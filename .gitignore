@@ -1,0 +1,5 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.pt
+vision_rover_cuda/secrets.h
