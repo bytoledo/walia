@@ -1,12 +1,12 @@
 #include "esp_camera.h"
 #include <WiFi.h>
-#include <WebServer.h>
-#include "esp_http_server.h"
+#include <WiFiUdp.h>
+#include "esp_wifi.h"
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
-#include <lwip/sockets.h>
 
 // ================= ASIGNACIÓN DE PINES (AI-THINKER ESP32-CAM) =================
+// Bus de cámara OV2640 (SCCB + datos paralelos D0-D7)
 #define PWDN_GPIO_NUM     32
 #define RESET_GPIO_NUM    -1
 #define XCLK_GPIO_NUM      0
@@ -25,28 +25,32 @@
 #define HREF_GPIO_NUM     23
 #define PCLK_GPIO_NUM     22
 
-// Pines de tracción (Puente H L298N)
+// Pines de tracción: Puente H L298N (IN1/IN2 motor izq, IN3/IN4 motor der)
 #define PIN_IN1           12
 #define PIN_IN2           13
 #define PIN_IN3           14
 #define PIN_IN4           15
 
-// Flash integrado
+// Flash LED integrado (GPIO 4, alta corriente)
 #define PIN_FLASH          4
 
-// Canales PWM (LEDC) - compatibilidad Core 2.x / 3.x
+// Canales PWM (LEDC) - compatibilidad Core 2.x (por canal) / 3.x (por pin)
 #define CH_IN1             1
 #define CH_IN2             2
 #define CH_IN3             3
 #define CH_IN4             4
 #define CH_FLASH           5
 
-#define PWM_FREQ        1000
-#define PWM_RESOLUTION     8
-#define FLASH_PWM_FREQ  5000
+#define PWM_FREQ        1000   // 1 kHz para motores DC
+#define PWM_RESOLUTION     8   // 8 bits (0-255)
+#define FLASH_PWM_FREQ  5000   // 5 kHz evita parpadeo visible en cámara
 
-// Tiempo máximo sin recibir comando antes de detener motores (ms)
-#define FAILSAFE_TIMEOUT_MS 600
+// Failsafe: detiene motores si no hay comando válido en este lapso (ms)
+#define FAILSAFE_TIMEOUT_MS 1500
+
+// Protocolo UDP: puerto fijo de control y MTU segura por fragmento
+#define UDP_CTRL_PORT   8888
+#define UDP_CHUNK_SIZE  1400
 
 #ifndef ESP_ARDUINO_VERSION_VAL
 #define ESP_ARDUINO_VERSION_VAL(major, minor, patch) ((major << 16) | (minor << 8) | (patch))
@@ -57,6 +61,7 @@
 #include "secrets.h"
 
 // ================= CLASE: GESTOR DE CÁMARA =================
+// Configura sensor OV2640 en QVGA JPEG con doble búfer PSRAM
 class CameraManager {
 public:
   static bool init() {
@@ -80,15 +85,15 @@ public:
     config.pin_pwdn     = PWDN_GPIO_NUM;
     config.pin_reset    = RESET_GPIO_NUM;
 
-    // Reloj a 10 MHz para filtrar ruido electromagnético
-    config.xclk_freq_hz = 10000000;
+    // Reloj 20 MHz y compresión JPEG q=16
+    config.xclk_freq_hz = 20000000;
     config.pixel_format = PIXFORMAT_JPEG;
-    config.frame_size   = FRAMESIZE_QVGA; // 320x240
-    config.jpeg_quality = 24;             // Ligero para Wi-Fi con ruido sin perder detección YOLO
+    config.frame_size   = FRAMESIZE_QVGA; // 320x240: coincide con entrada YOLOv8
+    config.jpeg_quality = 16;
     if (psramFound()) {
       config.fb_location = CAMERA_FB_IN_PSRAM;
       config.fb_count    = 2;
-      config.grab_mode   = CAMERA_GRAB_LATEST; // Purga búfer DMA automáticamente
+      config.grab_mode   = CAMERA_GRAB_LATEST; // Descarta frames viejos en DMA
     } else {
       config.fb_location = CAMERA_FB_IN_DRAM;
       config.fb_count    = 1;
@@ -101,25 +106,34 @@ public:
       return false;
     }
 
+    // Ajuste automático de exposición, balance de blancos y ganancia moderada
     sensor_t *s = esp_camera_sensor_get();
     if (s) {
       s->set_whitebal(s, 1);
       s->set_awb_gain(s, 1);
       s->set_wb_mode(s, 0);
+      s->set_exposure_ctrl(s, 1);
+      s->set_aec2(s, 1);
+      s->set_ae_level(s, -1);
+      s->set_gain_ctrl(s, 1);
+      s->set_gainceiling(s, (gainceiling_t)2);
+      s->set_brightness(s, -1);
     }
     Serial.println("[CÁMARA] Sensor OV2640 inicializado con éxito.");
     return true;
   }
 };
 
-// ================= CLASE: CONTROLADOR DE TRACCIÓN Y CINEMÁTICA =================
+// ================= CONTROLADOR DE TRACCIÓN Y CAMARA =================
+// Gestiona PWM del puente H L298N, giros diferenciales y failsafe por inactividad
 class MotionController {
 private:
   int speedPwm = 160;
-  float turnRatio = 0.45f;
+  float turnRatio = 0.45f;          // Factor de reducción para rueda interior en giros
   char currentCmd = 'S';
   unsigned long lastCommandMs = 0;
 
+  // Abstracción LEDC: Core 3.x indexa por GPIO; Core 2.x indexa por canal
   void writePinPWM(uint8_t pin, uint8_t ch, int value) {
 #if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
     ledcWrite(pin, value);
@@ -136,6 +150,7 @@ private:
   }
 
 public:
+  // Inicializa canales PWM para motores y flash; arranca en estado seguro (detenido)
   void init() {
 #if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
     ledcAttachChannel(PIN_IN1, PWM_FREQ, PWM_RESOLUTION, CH_IN1);
@@ -182,12 +197,14 @@ public:
     writePWM(0, 0, 0, 0);
   }
 
+  // Detención automática si expira FAILSAFE_TIMEOUT_MS sin recibir comandos
   void checkFailsafe() {
     if (currentCmd != 'S' && (millis() - lastCommandMs) > FAILSAFE_TIMEOUT_MS) {
       stop();
     }
   }
 
+  // F/B/L/R cardinales, G/I/H/J giros con innerSpeed
   void execute(char cmd) {
     lastCommandMs = millis();
     currentCmd = cmd;
@@ -200,7 +217,7 @@ public:
       case 'L': writePWM(0, speedPwm, 0, speedPwm); break;
       case 'R': writePWM(speedPwm, 0, speedPwm, 0); break;
 
-      // Giros combinados corregidos
+      // Giros proporcionales (rueda interior reducida por turnRatio)
       case 'G': // Adelante + Izquierda
         writePWM(innerSpeed, 0, 0, speedPwm);
         break;
@@ -225,78 +242,128 @@ public:
   }
 };
 
-// ================= CLASE: GESTOR DE SERVICIOS Y RED =================
+// ================= GESTOR DE SERVICIOS Y RED =================
+// Recibe comandos (M/L/P) en puerto 8888 y transmite JPEG fragmentado al host
 class RoverNetwork {
 private:
-  WebServer controlServer;
-  httpd_handle_t streamHttpd = NULL;
+  WiFiUDP udpCtrl;
+  WiFiUDP udpStream;
   MotionController &motion;
 
-  static esp_err_t streamHandler(httpd_req_t *req) {
-    camera_fb_t *fb = NULL;
-    esp_err_t res = ESP_OK;
-    size_t _jpg_buf_len = 0;
-    uint8_t *_jpg_buf = NULL;
-    char part_buf[64];
+  IPAddress clientIp;
+  uint16_t clientVideoPort = 0;
+  unsigned long lastPingMs = 0;
+  unsigned long lastFrameMs = 0;
+  uint32_t frameSeq = 0;
+  uint8_t txBuf[8 + UDP_CHUNK_SIZE]; // Cabecera 8B + payload máximo 1400B
 
-    res = httpd_resp_set_type(req, "multipart/x-mixed-replace; boundary=frame");
-    if (res != ESP_OK) return res;
+  // Procesa datagramas entrantes; drena hasta 8 para priorizar el comando más reciente
+  void handleUdpPacket() {
+    for (int i = 0; i < 8; i++) {
+      int pktLen = udpCtrl.parsePacket();
+      if (pktLen <= 0) break;
 
-    // Desactiva algoritmo de Nagle para enviar cada frame al instante
-    int sock = httpd_req_to_sockfd(req);
-    int nodelay = 1;
-    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+      char buf[64];
+      int n = udpCtrl.read(buf, sizeof(buf) - 1);
+      if (n <= 0) continue;
+      buf[n] = '\0';
 
-    while (true) {
-      fb = esp_camera_fb_get();
-      if (!fb) {
-        res = ESP_FAIL;
-        break;
-      }
-
-      if (fb->format != PIXFORMAT_JPEG) {
-        bool jpeg_converted = frame2jpg(fb, 80, &_jpg_buf, &_jpg_buf_len);
-        esp_camera_fb_return(fb);
-        fb = NULL;
-        if (!jpeg_converted) {
-          res = ESP_FAIL;
-          break;
+      if (buf[0] == 'M' && buf[1] == ',') {
+        // M,<cmd>,<speed>,<ratio> -> actualiza y ejecuta
+        char cmd = buf[2];
+        int spd = -1;
+        float ratio = -1.0f;
+        char *p1 = strchr(buf + 3, ',');
+        if (p1) {
+          spd = atoi(p1 + 1);
+          char *p2 = strchr(p1 + 1, ',');
+          if (p2) ratio = atof(p2 + 1);
         }
-      } else {
-        _jpg_buf_len = fb->len;
-        _jpg_buf = fb->buf;
+        if (spd >= 0) motion.setSpeed(spd);
+        if (ratio >= 0.0f) motion.setTurnRatio(ratio);
+        motion.execute(cmd);
+      } else if (buf[0] == 'L' && buf[1] == ',') {
+        // L,<0..255> -> intensidad PWM del flash LED
+        motion.setFlash(atoi(buf + 2));
+      } else if (buf[0] == 'P' && buf[1] == ',') {
+        // P,<video_port> -> registra destino del stream y responde RSSI
+        uint16_t vport = (uint16_t)atoi(buf + 2);
+        if (vport > 0) {
+          clientIp = udpCtrl.remoteIP();
+          clientVideoPort = vport;
+          lastPingMs = millis();
+        }
+        char rssiMsg[24];
+        snprintf(rssiMsg, sizeof(rssiMsg), "R,%d dBm", WiFi.RSSI());
+        udpCtrl.beginPacket(udpCtrl.remoteIP(), udpCtrl.remotePort());
+        udpCtrl.write((const uint8_t *)rssiMsg, strlen(rssiMsg));
+        udpCtrl.endPacket();
       }
-
-      size_t hlen = snprintf(part_buf, 64, "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n", _jpg_buf_len);
-      res = httpd_resp_send_chunk(req, part_buf, hlen);
-      if (res == ESP_OK) {
-        res = httpd_resp_send_chunk(req, (const char *)_jpg_buf, _jpg_buf_len);
-      }
-      if (res == ESP_OK) {
-        res = httpd_resp_send_chunk(req, "\r\n", 2);
-      }
-
-      if (fb) {
-        esp_camera_fb_return(fb);
-        fb = NULL;
-        _jpg_buf = NULL;
-      } else if (_jpg_buf) {
-        free(_jpg_buf);
-        _jpg_buf = NULL;
-      }
-
-      if (res != ESP_OK) break;
     }
-    return res;
+  }
+
+  // Captura frame y lo fragmenta en chunks (~15 FPS máx, pausa tras 5 s sin ping)
+  void sendVideoFrame() {
+    unsigned long now = millis();
+    if (clientVideoPort == 0 || (now - lastPingMs) > 5000) return;
+    if ((now - lastFrameMs) < 66) return;
+    lastFrameMs = now;
+
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (!fb) return;
+
+    uint8_t *jpgBuf = fb->buf;
+    size_t jpgLen = fb->len;
+    bool converted = false;
+
+    if (fb->format != PIXFORMAT_JPEG) {
+      converted = frame2jpg(fb, 80, &jpgBuf, &jpgLen);
+      esp_camera_fb_return(fb);
+      fb = NULL;
+      if (!converted) return;
+    }
+
+    uint8_t totalChunks = (uint8_t)((jpgLen + UDP_CHUNK_SIZE - 1) / UDP_CHUNK_SIZE);
+    if (totalChunks > 0 && totalChunks <= 64) {
+      frameSeq++;
+      for (uint8_t idx = 0; idx < totalChunks; idx++) {
+        size_t offset = (size_t)idx * UDP_CHUNK_SIZE;
+        uint16_t chunkLen = (uint16_t)min((size_t)UDP_CHUNK_SIZE, jpgLen - offset);
+
+        // Cabecera 8B Big-Endian: frame_id (4B), chunk_len (2B), idx (1B), total (1B)
+        txBuf[0] = (frameSeq >> 24) & 0xFF;
+        txBuf[1] = (frameSeq >> 16) & 0xFF;
+        txBuf[2] = (frameSeq >> 8) & 0xFF;
+        txBuf[3] = frameSeq & 0xFF;
+        txBuf[4] = (chunkLen >> 8) & 0xFF;
+        txBuf[5] = chunkLen & 0xFF;
+        txBuf[6] = idx;
+        txBuf[7] = totalChunks;
+        memcpy(txBuf + 8, jpgBuf + offset, chunkLen);
+
+        udpStream.beginPacket(clientIp, clientVideoPort);
+        udpStream.write(txBuf, 8 + chunkLen);
+        udpStream.endPacket();
+      }
+    }
+
+    if (fb) {
+      esp_camera_fb_return(fb);
+    } else if (converted && jpgBuf) {
+      free(jpgBuf);
+    }
   }
 
 public:
-  RoverNetwork(MotionController &m) : controlServer(80), motion(m) {}
+  RoverNetwork(MotionController &m) : motion(m) {}
 
+  // Conecta Wi-Fi en 802.11b/g sin ahorro de energía
   void init() {
     WiFi.mode(WIFI_STA);
-    WiFi.setSleep(false);         // Minimiza latencia en comandos HTTP y streaming
-    WiFi.setAutoReconnect(true);  // Reconexión automática en segundo plano ante microcortes
+    esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G);
+    WiFi.setTxPower(WIFI_POWER_19_5dBm);
+    WiFi.setSleep(false);
+    WiFi.setAutoReconnect(true);
     WiFi.begin(WIFI_SSID, WIFI_PASS);
     Serial.print("[WIFI] Conectando");
 
@@ -309,68 +376,21 @@ public:
     Serial.print("[WIFI] IP Asignada: ");
     Serial.println(WiFi.localIP());
 
-    // Endpoint Atómico Consolidado
-    controlServer.on("/action", [this]() {
-      // 1. Se sincroniza la velocidad primero si viene presente
-      if (controlServer.hasArg("speed")) {
-        int spd = controlServer.arg("speed").toInt();
-        motion.setSpeed(spd);
-      }
-      // 2. Se sincroniza la relación de giro si viene presente
-      if (controlServer.hasArg("ratio")) {
-        float r = controlServer.arg("ratio").toFloat();
-        motion.setTurnRatio(r);
-      }
-      // 3. Se sincroniza el flash si viene presente
-      if (controlServer.hasArg("flash")) {
-        int fls = controlServer.arg("flash").toInt();
-        motion.setFlash(fls);
-      }
-      // 4. Se ejecuta la cinemática con las variables ya cargadas
-      if (controlServer.hasArg("go")) {
-        char cmd = controlServer.arg("go")[0];
-        motion.execute(cmd);
-      }
-      controlServer.send(200, "text/plain", "OK");
-    });
-
-    controlServer.on("/rssi", [this]() {
-      int rssi = WiFi.RSSI();
-      controlServer.send(200, "text/plain", String(rssi) + " dBm");
-    });
-
-    controlServer.begin();
-    Serial.println("[HTTP] Servidor de control listo en puerto 80.");
-
-    // Servidor MJPEG Streaming (Puerto 81)
-    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.server_port = 81;
-    config.ctrl_port = 32769;
-    config.max_open_sockets = 2;
-    config.lru_purge_enable = true; // Purga sockets colgados al reconectar Python
-    config.send_wait_timeout = 2;
-    config.recv_wait_timeout = 2;
-
-    httpd_uri_t stream_uri = {
-      .uri       = "/stream",
-      .method    = HTTP_GET,
-      .handler   = streamHandler,
-      .user_ctx  = NULL
-    };
-
-    if (httpd_start(&streamHttpd, &config) == ESP_OK) {
-      httpd_register_uri_handler(streamHttpd, &stream_uri);
-      Serial.println("[STREAM] Servidor MJPEG activo en puerto 81.");
-    }
+    udpCtrl.begin(UDP_CTRL_PORT);
+    udpStream.begin(0);
+    Serial.printf("[UDP] Control en puerto %d | Stream UDP dinámico activo.\n", UDP_CTRL_PORT);
   }
 
+  // Ciclo principal de red: corta motores si cae Wi-Fi, valida failsafe, atiende UDP y video
   void handleClient() {
     if (WiFi.status() != WL_CONNECTED) {
       motion.stop();
-    } else {
-      motion.checkFailsafe();
+      delay(10);
+      return;
     }
-    controlServer.handleClient();
+    motion.checkFailsafe();
+    handleUdpPacket();
+    sendVideoFrame();
   }
 };
 
@@ -380,7 +400,8 @@ RoverNetwork* netManager = nullptr;
 
 // ================= SETUP Y LOOP =================
 void setup() {
-  WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0); // Evita reinicios por micro-caídas de voltaje al activar Wi-Fi/cámara
+  // Desactiva detector brownout ante picos de corriente de Wi-Fi/cámara/motores
+  WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
   Serial.begin(115200);
   delay(200);
   Serial.println("\n--- INICIALIZANDO NODO ESP32-CAM ---");
