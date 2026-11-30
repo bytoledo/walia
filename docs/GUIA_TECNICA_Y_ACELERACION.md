@@ -1,6 +1,6 @@
-# Guía Técnica, Operación y Alternativas de Aceleración — Vision Rover CUDA
+# Guía Técnica, Operación y Alternativas de Aceleración — WALIA
 
-Documento técnico de referencia para arquitectura, despliegue, operación y mantenimiento del sistema **Vision Rover CUDA**.
+Documento técnico de referencia para arquitectura, despliegue, operación y mantenimiento del sistema **WALIA** (*Wireless Accelerated Low-latency Inference Apparatus*).
 
 ---
 

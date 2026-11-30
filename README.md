@@ -1,6 +1,8 @@
 <div align="center">
 
-# Vision Rover CUDA
+# WALIA
+
+**Wireless Accelerated Low-latency Inference Apparatus**
 
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat&logo=python&logoColor=white)
 ![CUDA](https://img.shields.io/badge/CUDA-PyTorch-76B900?style=flat&logo=nvidia&logoColor=white)
@@ -92,8 +94,8 @@ flowchart TD
 ### 1. Clonar el repositorio
 
 ```bash
-git clone https://github.com/bytoledo/vision-rover-cuda.git
-cd vision-rover-cuda
+git clone https://github.com/bytoledo/walia.git
+cd walia
 ```
 
 ### 2. Configurar y cargar el firmware al ESP32-CAM
